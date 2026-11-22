@@ -3,17 +3,20 @@ class OcrLine {
   final String text;
   final Map<String, int> bbox;
   final double? confidence;
+  final bool lowConfidence;
 
   const OcrLine({
     required this.text,
     required this.bbox,
     this.confidence,
+    this.lowConfidence = false,
   });
 
   Map<String, dynamic> toJson() => {
         'text': text,
         'bbox': bbox,
         'confidence': confidence,
+        'low_confidence': lowConfidence,
       };
 }
 
@@ -24,6 +27,7 @@ class OcrResult {
   final List<OcrLine> lines;
   final int processingMs;
   final String status;
+  final double? avgConfidence;
 
   const OcrResult({
     required this.imageId,
@@ -32,6 +36,7 @@ class OcrResult {
     required this.lines,
     required this.processingMs,
     required this.status,
+    this.avgConfidence,
   });
 
   Map<String, dynamic> toJson() => {
@@ -41,5 +46,6 @@ class OcrResult {
         'lines': lines.map((line) => line.toJson()).toList(),
         'processing_ms': processingMs,
         'status': status,
+        'avg_confidence': avgConfidence,
       };
 }

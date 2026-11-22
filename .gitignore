@@ -4,3 +4,6 @@ __pycache__/
 build/
 .idea/
 ocr_outputs/
+# Local test data and backup
+/experiments/
+/workstream_b_old_backup/

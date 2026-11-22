@@ -4,16 +4,27 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:path_provider/path_provider.dart';
 
-import 'ocr/mlkit_ocr_engine.dart';
+import 'services/preprocessing_client.dart';
+import 'config/app_config.dart';
 import 'ocr/ocr_result.dart';
+import 'ocr/ocr_engine.dart';
+import 'ocr/paddle_ocr_engine.dart';
+import 'ocr/ocr_evaluation_logger.dart';
 
-void main() {
-  runApp(const ScanScriptApp());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  final config = await AppConfig.load();
+
+  runApp(ScanScriptApp(config: config));
 }
 
 class ScanScriptApp extends StatelessWidget {
-  const ScanScriptApp({super.key});
+  final AppConfig config;
+
+  const ScanScriptApp({super.key, required this.config});
 
   @override
   Widget build(BuildContext context) {
@@ -24,13 +35,15 @@ class ScanScriptApp extends StatelessWidget {
         colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF2563EB)),
         useMaterial3: true,
       ),
-      home: const ScanScriptHomePage(),
+      home: ScanScriptHomePage(config: config),
     );
   }
 }
 
 class ScanScriptHomePage extends StatefulWidget {
-  const ScanScriptHomePage({super.key});
+  final AppConfig config;
+
+  const ScanScriptHomePage({super.key, required this.config});
 
   @override
   State<ScanScriptHomePage> createState() => _ScanScriptHomePageState();
@@ -38,7 +51,35 @@ class ScanScriptHomePage extends StatefulWidget {
 
 class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
   final ImagePicker _picker = ImagePicker();
-  final MlKitOcrEngine _ocrEngine = MlKitOcrEngine();
+
+  // Workstream A preprocessing
+  final PreprocessingClient _preprocessingClient = PreprocessingClient();
+
+  File? _preprocessedImage;
+
+  // Mode preprocessing: automatic atau manual.
+  String _preprocessingMode = 'automatic';
+  bool _isIamImage = false;
+
+  String _preprocessingMethod = 'deskew_contrast_binarization';
+
+  String? _preprocessingWarning;
+  String? _selectedMethod;
+  double? _selectionScore;
+  int _candidateCount = 0;
+
+  String _currentImageId = DateTime.now().millisecondsSinceEpoch.toString();
+
+  int? _preprocessingMs;
+
+  late final OcrEngine _ocrEngine;
+
+  @override
+  void initState() {
+    super.initState();
+
+    _ocrEngine = PaddleOcrEngine();
+  }
 
   File? _selectedImage;
   OcrResult? _result;
@@ -49,18 +90,28 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
     try {
       final XFile? image = await _picker.pickImage(
         source: ImageSource.gallery,
-        imageQuality: 100,
+        maxWidth: 2500,
+        maxHeight: 2500,
       );
 
       if (image == null || !mounted) return;
 
       setState(() {
         _selectedImage = File(image.path);
+        _preprocessedImage = null;
         _result = null;
         _errorMessage = null;
+        _preprocessingWarning = null;
+        _preprocessingMs = null;
+        _selectedMethod = null;
+        _selectionScore = null;
+        _candidateCount = 0;
+        _isIamImage = false;
+        _currentImageId = DateTime.now().millisecondsSinceEpoch.toString();
       });
     } catch (e) {
       if (!mounted) return;
+
       setState(() {
         _errorMessage = 'Gagal memilih gambar: $e';
       });
@@ -76,7 +127,7 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
 
     try {
       final uri = Uri.parse(
-        'http://192.168.0.155:8000/preprocessed-image/$imageNumber',
+        'http://192.168.100.8:8000/preprocessed-image/$imageNumber',
       );
 
       final response = await http.get(uri).timeout(const Duration(seconds: 10));
@@ -95,8 +146,16 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
 
       setState(() {
         _selectedImage = imageFile;
+        _preprocessedImage = null;
         _result = null;
         _errorMessage = null;
+        _preprocessingWarning = null;
+        _preprocessingMs = null;
+        _selectedMethod = null;
+        _selectionScore = null;
+        _candidateCount = 0;
+        _isIamImage = true;
+        _currentImageId = DateTime.now().millisecondsSinceEpoch.toString();
       });
     } catch (e) {
       if (!mounted) return;
@@ -114,7 +173,7 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
       final jsonString = const JsonEncoder.withIndent('  ')
           .convert(_result!.toJson());
 
-      final uri = Uri.parse('http://192.168.0.155:8001/upload-json');
+      final uri = Uri.parse('http://192.168.100.8:8001/upload-json');
 
       final response = await http
           .post(
@@ -147,25 +206,152 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
     setState(() {
       _isProcessing = true;
       _errorMessage = null;
+      _preprocessingWarning = null;
+      _preprocessedImage = null;
+      _preprocessingMs = null;
+      _selectedMethod = null;
+      _selectionScore = null;
+      _candidateCount = 0;
       _result = null;
     });
 
     try {
+      // Secara default gunakan gambar asli.
+      File imageForOcr = _selectedImage!;
+      String imageId = _currentImageId;
+
+      // Gambar dari Workstream A sudah melalui preprocessing,
+      // sehingga tidak diproses ulang. Gambar galeri menggunakan
+      // salah satu dari dua mode: Automatic atau Manual.
+      if (!_isIamImage) {
+        try {
+          debugPrint(
+            '[Preprocessing] Mode: $_preprocessingMode. '
+            'Mengirim gambar ke Workstream A...',
+          );
+
+          final preprocessResult = _preprocessingMode == 'automatic'
+              ? await _preprocessingClient.preprocessImageAuto(
+                  imagePath: _selectedImage!.path,
+                )
+              : await _preprocessingClient.preprocessImage(
+                  imagePath: _selectedImage!.path,
+                  method: _preprocessingMethod,
+                );
+
+          final directory = await Directory.systemTemp.createTemp(
+            'scanscript_',
+          );
+
+          final processedFile = File('${directory.path}/preprocessed.png');
+
+          await processedFile.writeAsBytes(preprocessResult.imageBytes);
+
+          imageForOcr = processedFile;
+
+          if (preprocessResult.imageId.isNotEmpty) {
+            imageId = preprocessResult.imageId;
+          }
+
+          if (!mounted) return;
+
+          setState(() {
+            _preprocessedImage = processedFile;
+            _preprocessingMs = preprocessResult.preprocessingMs;
+            _selectedMethod = preprocessResult.method;
+            _selectionScore = preprocessResult.selectionScore;
+            _candidateCount = preprocessResult.candidateCount;
+          });
+
+          debugPrint('[Preprocessing] Berhasil!');
+          debugPrint('Mode: $_preprocessingMode');
+          debugPrint('Selected Method: ${preprocessResult.method}');
+          debugPrint('Selection Score: ${preprocessResult.selectionScore}');
+          debugPrint('Candidate Count: ${preprocessResult.candidateCount}');
+          debugPrint('Image ID: $imageId');
+          debugPrint('Time: ${preprocessResult.preprocessingMs} ms');
+          
+        } catch (e) {
+          debugPrint('[Preprocessing] Gagal: $e');
+
+          // Fallback: tetap lakukan OCR pada gambar asli.
+          imageForOcr = _selectedImage!;
+
+          if (!mounted) return;
+
+          setState(() {
+            _preprocessedImage = null;
+            _preprocessingMs = null;
+            _selectedMethod = null;
+            _selectionScore = null;
+            _candidateCount = 0;
+            _preprocessingWarning =
+                'Preprocessing Workstream A gagal. '
+                'OCR dilanjutkan menggunakan gambar asli. Detail: $e';
+          });
+        }
+      }
+
+      // OCR menggunakan PaddleOCR melalui Python backend.
       final result = await _ocrEngine.recognize(
-        imagePath: _selectedImage!.path,
-        imageId: DateTime.now().millisecondsSinceEpoch.toString(),
+        imagePath: imageForOcr.path,
+        imageId: imageId,
       );
+
+      // Simpan hasil OCR untuk evaluasi.
+      if (result.status == 'ok') {
+        try {
+          final directory = await getApplicationDocumentsDirectory();
+
+          final savedFile = await OcrEvaluationLogger.saveResult(
+            result: result,
+            directoryPath: '${directory.path}/ocr_evaluations',
+          );
+
+          debugPrint('[OCR Logger] Hasil tersimpan: ${savedFile.path}');
+        } catch (e) {
+          debugPrint('[OCR Logger] Gagal menyimpan hasil evaluasi: $e');
+        }
+      }
+
+      debugPrint('========== OCR RESULT ==========');
+      debugPrint(jsonEncode(result.toJson()));
+      debugPrint('Status: ${result.status}');
+      debugPrint('Average confidence: ${result.avgConfidence}');
+      debugPrint('Jumlah baris: ${result.lines.length}');
+
+      for (int i = 0; i < result.lines.length; i++) {
+        final line = result.lines[i];
+
+        debugPrint(
+          'Baris ${i + 1}: ${line.text} | '
+          'Confidence: ${line.confidence} | '
+          'Low confidence: ${line.lowConfidence}',
+        );
+      }
+
+      debugPrint('================================');
 
       if (!mounted) return;
 
       setState(() {
         _result = result;
+
         if (result.status != 'ok') {
           _errorMessage = 'OCR belum berhasil. Status: ${result.status}';
+        } else if (result.fullText.trim().isEmpty) {
+          _errorMessage =
+              'Teks tidak berhasil dikenali. Silakan coba gambar lain.';
+        } else if (result.avgConfidence != null &&
+            result.avgConfidence! < widget.config.lowConfidenceThreshold) {
+          _errorMessage =
+              'Hasil OCR memiliki tingkat keyakinan rendah. '
+              'Silakan periksa kembali teks.';
         }
       });
     } catch (e) {
       if (!mounted) return;
+
       setState(() {
         _errorMessage = 'Terjadi kesalahan saat OCR: $e';
       });
@@ -181,7 +367,39 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
   @override
   void dispose() {
     _ocrEngine.close();
+    _preprocessingClient.close();
     super.dispose();
+  }
+
+  Widget _buildMetadataRow(String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 155,
+            child: Text(
+              label,
+              style: const TextStyle(
+                fontSize: 12,
+                color: Colors.black54,
+              ),
+            ),
+          ),
+          const Text(': '),
+          Expanded(
+            child: Text(
+              value,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -220,6 +438,152 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
                 ),
               ),
               const SizedBox(height: 28),
+              // Pengaturan preprocessing Workstream A
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: Colors.black12),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Pengaturan Preprocessing',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    if (_isIamImage) ...[
+                      const SizedBox(height: 8),
+                      const Text(
+                        'Gambar dari Workstream A dianggap sudah diproses dan akan langsung diteruskan ke OCR.',
+                        style: TextStyle(
+                          color: Colors.black54,
+                          fontSize: 12,
+                          height: 1.4,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Pilih mode preprocessing',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 10),
+                    SegmentedButton<String>(
+                      segments: const [
+                        ButtonSegment<String>(
+                          value: 'automatic',
+                          label: Text('Automatic'),
+                          icon: Icon(Icons.auto_awesome),
+                        ),
+                        ButtonSegment<String>(
+                          value: 'manual',
+                          label: Text('Manual'),
+                          icon: Icon(Icons.tune),
+                        ),
+                      ],
+                      selected: {_preprocessingMode},
+                      onSelectionChanged: (_isProcessing || _isIamImage)
+                          ? null
+                          : (selection) {
+                              setState(() {
+                                _preprocessingMode = selection.first;
+                                _preprocessedImage = null;
+                                _preprocessingMs = null;
+                                _selectedMethod = null;
+                                _selectionScore = null;
+                                _candidateCount = 0;
+                                _result = null;
+                                _errorMessage = null;
+                                _preprocessingWarning = null;
+                              });
+                            },
+                      showSelectedIcon: false,
+                      style: const ButtonStyle(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ),
+                    if (_preprocessingMode == 'automatic' && !_isIamImage) ...[
+                      const SizedBox(height: 8),
+                      const Text(
+                        'Sistem akan mencoba kandidat preprocessing dan memilih hasil terbaik secara otomatis.',
+                        style: TextStyle(
+                          color: Colors.black54,
+                          fontSize: 12,
+                          height: 1.4,
+                        ),
+                      ),
+                    ],
+                    if (_preprocessingMode == 'manual' && !_isIamImage) ...[
+                      const SizedBox(height: 16),
+                      const Text(
+                        'Metode preprocessing',
+                        style: TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 8),
+                      DropdownButtonFormField<String>(
+                        initialValue: _preprocessingMethod,
+                        decoration: const InputDecoration(
+                          border: OutlineInputBorder(),
+                          contentPadding: EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                        ),
+                        items: const [
+                        DropdownMenuItem(
+                          value: 'original',
+                          child: Text('Original'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'contrast',
+                          child: Text('Contrast'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'binarization',
+                          child: Text('Binarization'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'contrast_binarization',
+                          child: Text('Contrast + Binarization'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'deskew',
+                          child: Text('Deskew'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'deskew_contrast_binarization',
+                          child: Text('Deskew + Contrast + Binarization'),
+                        ),
+                        ],
+                        onChanged: _isProcessing
+                            ? null
+                            : (value) {
+                                if (value != null) {
+                                  setState(() {
+                                    _preprocessingMethod = value;
+                                    _preprocessedImage = null;
+                                    _preprocessingMs = null;
+                                    _selectedMethod = null;
+                                    _selectionScore = null;
+                                    _candidateCount = 0;
+                                    _result = null;
+                                    _errorMessage = null;
+                                    _preprocessingWarning = null;
+                                  });
+                                }
+                              },
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 20),
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(20),
@@ -341,6 +705,107 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
                   ],
                 ),
               ),
+              if (_preprocessingWarning != null) ...[
+                const SizedBox(height: 16),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Colors.orange.shade50,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: Colors.orange.shade200),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.warning_amber_rounded,
+                        color: Colors.orange.shade800,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _preprocessingWarning!,
+                          style: TextStyle(color: Colors.orange.shade900),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              if (_preprocessedImage != null) ...[
+                const SizedBox(height: 20),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: Colors.black12),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Hasil Preprocessing',
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      if (_selectedImage != null) ...[
+                        const Text('Gambar asli'),
+                        const SizedBox(height: 8),
+                        Image.file(
+                          _selectedImage!,
+                          height: 180,
+                          width: double.infinity,
+                          fit: BoxFit.contain,
+                        ),
+                        const SizedBox(height: 16),
+                      ],
+                      const Text('Gambar setelah preprocessing'),
+                      const SizedBox(height: 8),
+                      Image.file(
+                        _preprocessedImage!,
+                        height: 180,
+                        width: double.infinity,
+                        fit: BoxFit.contain,
+                      ),
+                      const SizedBox(height: 12),
+                      if (_selectedMethod != null)
+                        _buildMetadataRow(
+                          'Metode terpilih',
+                          _selectedMethod!,
+                        ),
+                      if (_selectionScore != null)
+                        _buildMetadataRow(
+                          'Selection score',
+                          _selectionScore!.toStringAsFixed(4),
+                        ),
+                      if (_preprocessingMode == 'automatic')
+                        _buildMetadataRow(
+                          'Jumlah kandidat',
+                          '$_candidateCount',
+                        ),
+                      if (_preprocessingMs != null)
+                        _buildMetadataRow(
+                          'Waktu preprocessing',
+                          '$_preprocessingMs ms',
+                        ),
+                      if (_selectedMethod == null && _isIamImage)
+                        const Text(
+                          'Gambar diambil dari Workstream A dan tidak diproses ulang.',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: Colors.black54,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
               if (_errorMessage != null) ...[
                 const SizedBox(height: 16),
                 Container(
