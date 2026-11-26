@@ -1,4 +1,3 @@
-
 import 'dart:convert';
 import 'dart:io';
 
@@ -15,15 +14,16 @@ class OcrEvaluationLogger {
       await directory.create(recursive: true);
     }
 
-    final file = File(
-      '${directory.path}/${result.imageId}_${result.engine}.json',
+    final safeImageId = result.imageId.replaceAll(
+      RegExp(r'[^a-zA-Z0-9_-]'),
+      '_',
     );
+
+    final file = File('${directory.path}/${safeImageId}_ocr_result.json');
 
     const encoder = JsonEncoder.withIndent('  ');
 
-    await file.writeAsString(
-      encoder.convert(result.toJson()),
-    );
+    await file.writeAsString(encoder.convert(result.toJson()));
 
     return file;
   }

@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import uuid
 from datetime import datetime, timezone
@@ -38,6 +39,16 @@ ALLOWED_TYPES = (
     "image/png",
     "application/octet-stream",
 )
+
+QUALITY_CHECK_ENABLED = (
+    os.getenv("QUALITY_CHECK", "1").lower() not in ("0", "false", "no")
+)
+
+MIN_BRIGHTNESS = 50
+MAX_BRIGHTNESS = 248
+MIN_CONTRAST = 12
+MIN_SHARPNESS = 20
+QUALITY_CHECK_MAX_SIDE = 1000
 
 
 # ============================================================
@@ -99,6 +110,74 @@ def calculate_image_quality(image):
         "foreground_ratio": round(foreground_ratio, 4),
     }
 
+def check_photo_quality(image):
+    """
+    Memeriksa apakah foto asli layak diproses sebelum preprocessing.
+    """
+    if image is None or image.size == 0:
+        return {
+            "valid": False,
+            "reasons": ["invalid_image"],
+            "message": "Gambar kosong atau tidak valid.",
+            "metrics": {},
+        }
+
+    # Pastikan grayscale.
+    if len(image.shape) == 3:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = image
+
+    # Perkecil agar ukuran foto tidak memengaruhi nilai ketajaman.
+    height, width = gray.shape[:2]
+    max_side = max(height, width)
+
+    if max_side > QUALITY_CHECK_MAX_SIDE:
+        scale = QUALITY_CHECK_MAX_SIDE / max_side
+        gray = cv2.resize(
+            gray,
+            (max(1, int(width * scale)), max(1, int(height * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+
+    brightness = float(np.mean(gray))
+    contrast = float(np.std(gray))
+    sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    foreground_ratio = float(np.mean(gray < 200))
+
+    reasons = []
+
+    if brightness < MIN_BRIGHTNESS:
+        reasons.append("too_dark")
+
+    if foreground_ratio < 0.001 or (
+        brightness > MAX_BRIGHTNESS and contrast < MIN_CONTRAST
+    ):
+        reasons.append("blank")
+    elif contrast < MIN_CONTRAST:
+        reasons.append("low_contrast")
+
+    if sharpness < MIN_SHARPNESS:
+        reasons.append("blurry")
+
+    messages = {
+        "too_dark": "Foto terlalu gelap.",
+        "blank": "Foto terlalu terang atau tidak berisi tulisan.",
+        "low_contrast": "Tulisan pada foto kurang kontras.",
+        "blurry": "Foto terlalu buram.",
+    }
+
+    return {
+        "valid": len(reasons) == 0,
+        "reasons": reasons,
+        "message": messages[reasons[0]] if reasons else None,
+        "metrics": {
+            "brightness": round(brightness, 2),
+            "contrast": round(contrast, 2),
+            "sharpness": round(sharpness, 2),
+            "foreground_ratio": round(foreground_ratio, 4),
+        },
+    }
 
 # ============================================================
 # HTTP REQUEST HANDLER
@@ -225,6 +304,21 @@ class PreprocessingHandler(BaseHTTPRequestHandler):
                 )
 
             original_height, original_width = image.shape[:2]
+            
+            # Periksa kualitas gambar asli sebelum preprocessing.
+            if QUALITY_CHECK_ENABLED:
+                quality_check = check_photo_quality(image)
+
+                if not quality_check["valid"]:
+                    return self._send_json(
+                        422,
+                        {
+                            "error": "poor_quality",
+                            "message": quality_check["message"],
+                            "reasons": quality_check["reasons"],
+                            "metrics": quality_check["metrics"],
+                        },
+                    )
 
             processed, skew_angle = preprocess_image(
                 image,
@@ -326,6 +420,21 @@ class PreprocessingHandler(BaseHTTPRequestHandler):
                 )
 
             original_height, original_width = image.shape[:2]
+            
+            # Periksa kualitas gambar asli sebelum mencoba semua metode.
+            if QUALITY_CHECK_ENABLED:
+                quality_check = check_photo_quality(image)
+
+                if not quality_check["valid"]:
+                    return self._send_json(
+                        422,
+                        {
+                            "error": "poor_quality",
+                            "message": quality_check["message"],
+                            "reasons": quality_check["reasons"],
+                            "metrics": quality_check["metrics"],
+                        },
+                    )
 
             # Proses kandidat satu per satu agar tidak menyimpan keenam
             # gambar sekaligus di memori.
@@ -517,9 +626,11 @@ class PreprocessingHandler(BaseHTTPRequestHandler):
         requested_id = params.get("image_id", [None])[0]
 
         try:
-            if requested_id:
-                return str(uuid.UUID(requested_id))
-            return str(uuid.uuid4())
+            if not requested_id:
+                return None
+            
+            return str(uuid.UUID(requested_id))
+
         except (ValueError, AttributeError, TypeError):
             return None
 

@@ -4,10 +4,11 @@ import os
 os.environ["PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT"] = "False"
 
 import tempfile
-import uuid
+import uuid 
 import time
+import threading
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, Future
 from typing import Any
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
@@ -25,9 +26,51 @@ executor = ThreadPoolExecutor(max_workers=1)
 
 ocr_engine = None
 jobs: dict[str, dict[str, Any]] = {}
+job_futures: dict[str, Future] = {}
 
+jobs_lock = threading.Lock()
+
+def update_job(job_id: str, **updates):
+    """Memperbarui data job dengan aman."""
+    with jobs_lock:
+        job = jobs.get(job_id)
+
+        if job is None:
+            return
+
+        # Jangan menimpa status akhir yang sudah ditetapkan.
+        if job["status"] in ("timeout", "cancelled"):
+            return
+
+        job.update(updates)
+
+# Batas waktu khusus untuk proses prediksi PaddleOCR,
+# tidak termasuk antrean job dan pemuatan model.
 LOW_CONFIDENCE_THRESHOLD = 0.65
+OCR_TIMEOUT_SECONDS = 60
 
+def mark_job_timeout(job_id: str):
+    """Mengubah status job menjadi timeout jika masih berjalan."""
+    with jobs_lock:
+        job = jobs.get(job_id)
+
+        if job and job["status"] in ("pending", "processing"):
+            job["status"] = "timeout"
+            job["result"] = None
+            job["error"] = (
+                f"Proses OCR melebihi batas waktu "
+                f"{OCR_TIMEOUT_SECONDS} detik."
+            )
+            
+def is_job_terminal(job_id: str) -> bool:
+    """Memeriksa apakah job sudah mencapai status akhir."""
+    with jobs_lock:
+        job = jobs.get(job_id)
+
+        return (
+            job is None
+            or job["status"] in ("completed", "failed", "timeout", "cancelled")
+        )
 
 def get_ocr_engine():
     """Memuat model PaddleOCR satu kali."""
@@ -181,11 +224,14 @@ def group_text_into_lines(texts, scores, polygons):
 
 def run_ocr(job_id: str, image_path: str, image_id: str):
     """Menjalankan OCR di background."""
-    jobs[job_id]["status"] = "processing"
-
+    update_job(job_id, status="processing")
+    
     start_time = time.perf_counter()
-
+    
     try:
+        if is_job_terminal(job_id):
+            return
+
         engine = get_ocr_engine()
 
         # Mengecek ukuran gambar sebelum OCR
@@ -193,10 +239,27 @@ def run_ocr(job_id: str, image_path: str, image_id: str):
 
         with Image.open(image_path) as img:
             print(f"[Paddle] Image size: {img.size}")
+            
+            if is_job_terminal(job_id):
+                return
 
         predict_start = time.perf_counter()
 
-        prediction = engine.predict(input=image_path)
+        timeout_timer = threading.Timer(
+            OCR_TIMEOUT_SECONDS,
+            mark_job_timeout,
+            args=(job_id,),
+        )
+
+        timeout_timer.start()
+
+        try:
+            prediction = engine.predict(input=image_path)
+        finally:
+            timeout_timer.cancel()
+            
+        if is_job_terminal(job_id):
+            return
 
         predict_ms = round((time.perf_counter() - predict_start) * 1000)
 
@@ -212,14 +275,18 @@ def run_ocr(job_id: str, image_path: str, image_id: str):
         scores = prediction_data.get("rec_scores", []) or []
             
         # Ambil bounding box, gunakan rec_boxes jika rec_polys tidak tersedia.
-        polygons = prediction_data.get("rec_polys", None)
+        polygons = prediction_data.get("rec_polys")
+
+        if polygons is None or len(polygons) == 0:
+            polygons = prediction_data.get("rec_boxes")
 
         if polygons is None:
-            polygons = prediction_data.get("rec_boxes", []) or []
-
-        # Filter hasil OCR berdasarkan teks dan confidence.
-        filtered_results = []
-
+            polygons = []
+            
+        
+        # Filter hasil OCR berdasarkan teks, confidence, dan ukuran bounding box.
+        candidates = []
+        
         for i, text in enumerate(texts):
             if not str(text).strip():
                 continue
@@ -227,8 +294,38 @@ def run_ocr(job_id: str, image_path: str, image_id: str):
             score = float(scores[i]) if i < len(scores) else None
             polygon = polygons[i] if polygons is not None and i < len(polygons) else None
 
-            # Buang teks dengan confidence rendah.
-            if score is not None and score < 0.5:
+            bbox = polygon_to_bbox(polygon)
+
+            candidates.append((text, score, polygon, bbox))
+
+        # Hitung tinggi median bounding box sebagai acuan ukuran teks.
+        heights = [
+            item[3]["height"]
+            for item in candidates
+            if item[3]["height"] > 0
+        ]
+
+        median_height = sorted(heights)[len(heights) // 2] if heights else 0
+
+        filtered_results = []
+
+        for text, score, polygon, bbox in candidates:
+            is_low_confidence = (
+                score is not None and score < LOW_CONFIDENCE_THRESHOLD
+            )
+
+            is_tiny_box = (
+                median_height > 0
+                and bbox["height"] < median_height * 0.40
+            )
+
+            # Buang hanya deteksi yang sekaligus kecil dan confidence-nya rendah.
+            if is_low_confidence and is_tiny_box:
+                print(
+                    f"[Paddle] Noise diabaikan: {text} "
+                    f"| Confidence: {score} "
+                    f"| Height: {bbox['height']}"
+                )
                 continue
 
             filtered_results.append((text, score, polygon))
@@ -246,14 +343,6 @@ def run_ocr(job_id: str, image_path: str, image_id: str):
 
         print("==================================\n")
 
-        # Fallback jika model memberikan rec_boxes.
-        if polygons is None:
-            polygons = prediction_data.get("rec_boxes", []) or []
-
-        # Fallback jika model memberikan rec_boxes.
-        if polygons is None:
-            polygons = prediction_data.get("rec_boxes", []) or []
-
         # Mengelompokkan hasil deteksi menjadi baris tulisan.
         lines = group_text_into_lines(texts, scores, polygons)
 
@@ -266,30 +355,40 @@ def run_ocr(job_id: str, image_path: str, image_id: str):
 
         avg_confidence = sum(valid_scores) / len(valid_scores) if valid_scores else None
 
-        processing_ms = predict_ms
+        processing_ms = round((time.perf_counter() - start_time) * 1000)
 
+        status = (
+            "low_confidence"
+            if avg_confidence is not None
+            and avg_confidence < LOW_CONFIDENCE_THRESHOLD
+            else "success"
+        )
+        
         result = {
             "image_id": image_id,
-            "engine": "PaddleOCR-PP-OCRv5_mobile",
+            "engine": "PaddleOCR-PP-OCRv5_mobile_det+PP-OCRv6_medium_rec",
             "full_text": full_text,
             "lines": lines,
             "processing_ms": processing_ms,
-            "status": "ok",
+            "status": status,
             "avg_confidence": avg_confidence,
+            "error_reason": None,
         }
 
-        jobs[job_id] = {
-            "status": "completed",
-            "result": result,
-            "error": None,
-        }
+        update_job(
+            job_id,
+            status="completed",
+            result=result,
+            error=None,
+        )
 
     except Exception as error:
-        jobs[job_id] = {
-            "status": "error",
-            "result": None,
-            "error": str(error),
-        }
+        update_job(
+            job_id,
+            status="failed",
+            result=None,
+            error=str(error),
+        )
 
     finally:
         try:
@@ -325,7 +424,9 @@ async def create_ocr_job(
             detail="Format gambar tidak didukung.",
         )
 
-    image_bytes = await file.read()
+    MAX_FILE_SIZE = 15 * 1024 * 1024
+
+    image_bytes = await file.read(MAX_FILE_SIZE + 1)
 
     if not image_bytes:
         raise HTTPException(
@@ -333,7 +434,7 @@ async def create_ocr_job(
             detail="File gambar kosong.",
         )
 
-    if len(image_bytes) > 15 * 1024 * 1024:
+    if len(image_bytes) > MAX_FILE_SIZE:
         raise HTTPException(
             status_code=413,
             detail="Ukuran gambar maksimal 15 MB.",
@@ -349,18 +450,22 @@ async def create_ocr_job(
         temp_file.write(image_bytes)
         image_path = temp_file.name
 
-    jobs[job_id] = {
-        "status": "pending",
-        "result": None,
-        "error": None,
-    }
+    with jobs_lock:
+        jobs[job_id] = {
+            "status": "pending",
+            "result": None,
+            "error": None,
+            "image_path": image_path,
+        }
 
-    executor.submit(
+    future = executor.submit(
         run_ocr,
         job_id,
         image_path,
         actual_image_id,
     )
+    with jobs_lock:
+        job_futures[job_id] = future
 
     return {
         "job_id": job_id,
@@ -370,9 +475,83 @@ async def create_ocr_job(
     }
 
 
+@app.post("/ocr/jobs/{job_id}/cancel")
+def cancel_ocr_job(job_id: str):
+    """Membatalkan job OCR yang masih pending atau processing."""
+
+    image_path_to_remove = None
+
+    with jobs_lock:
+        job = jobs.get(job_id)
+
+        if job is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Job OCR tidak ditemukan.",
+            )
+
+        current_status = job["status"]
+
+        # Job yang sudah mencapai status akhir tidak dapat dibatalkan.
+        if current_status in ("completed", "failed", "timeout"):
+            return JSONResponse(
+                content={
+                    "job_id": job_id,
+                    "status": current_status,
+                    "message": "Job sudah selesai dan tidak dapat dibatalkan.",
+                }
+            )
+
+        if current_status == "cancelled":
+            return JSONResponse(
+                content={
+                    "job_id": job_id,
+                    "status": "cancelled",
+                    "message": "Job sudah dibatalkan sebelumnya.",
+                }
+            )
+
+        future = job_futures.get(job_id)
+
+        # Jika masih antre, batalkan Future agar worker tidak menjalankannya.
+        if future is not None and future.cancel():
+            image_path_to_remove = job.get("image_path")
+
+            message = "Job berhasil dibatalkan sebelum proses OCR dimulai."
+
+        else:
+            # Jika sudah berjalan, thread tidak dapat dihentikan paksa.
+            message = (
+                "Pembatalan diterima. Proses OCR yang sedang berjalan "
+                "akan dihentikan setelah prediksi selesai."
+            )
+
+        job["status"] = "cancelled"
+        job["result"] = None
+        job["error"] = "Job OCR dibatalkan oleh pengguna."
+
+    # File sementara dihapus langsung jika Future berhasil dibatalkan.
+    if image_path_to_remove:
+        try:
+            os.remove(image_path_to_remove)
+        except OSError:
+            pass
+
+    return JSONResponse(
+        content={
+            "job_id": job_id,
+            "status": "cancelled",
+            "message": message,
+        }
+    )
+
 @app.get("/ocr/jobs/{job_id}")
 def get_ocr_job(job_id: str):
-    job = jobs.get(job_id)
+    with jobs_lock:
+        job = jobs.get(job_id)
+
+        if job is not None:
+            job = job.copy()
 
     if job is None:
         raise HTTPException(
@@ -388,7 +567,7 @@ def get_ocr_job(job_id: str):
     if job["status"] == "completed":
         response["result"] = job["result"]
 
-    elif job["status"] == "failed":
+    elif job["status"] in ("failed", "timeout", "cancelled"):
         response["error"] = job["error"]
 
     return JSONResponse(content=response)

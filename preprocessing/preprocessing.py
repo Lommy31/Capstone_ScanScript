@@ -14,6 +14,22 @@ def load_image(image_path):
 
     return image
 
+def validate_image(image):
+    """Validate grayscale image input."""
+    if image is None:
+        raise ValueError("Input image cannot be None.")
+
+    if not isinstance(image, np.ndarray):
+        raise TypeError("Input must be a NumPy array.")
+
+    if image.size == 0:
+        raise ValueError("Input image is empty.")
+
+    if len(image.shape) != 2:
+        raise ValueError("Input image must be grayscale.")
+
+    if image.dtype != np.uint8:
+        raise ValueError("Input image must use uint8 data type.")
 
 def normalize_contrast(image):
     """Improve local contrast using CLAHE."""
@@ -55,16 +71,17 @@ def detect_skew_angle(image):
 
     angle = cv2.minAreaRect(coords)[-1]
 
-    if angle < -45:
-        angle = 90 + angle
-    else:
-        angle = angle
+    if angle > 45:
+        angle -= 90
+    elif angle < -45:
+        angle += 90
 
     return float(angle)
 
 
 def deskew_image(image, max_angle=15.0):
     """Rotate image to correct small handwriting skew."""
+    validate_image(image)
     angle = detect_skew_angle(image)
 
     if abs(angle) < 0.3 or abs(angle) > max_angle:
@@ -91,21 +108,26 @@ def deskew_image(image, max_angle=15.0):
     return corrected, angle
 
 
-def binarize_image(image):
+def binarize_image(image, block_size=41, constant=12):
     """Convert grayscale image to binary using adaptive thresholding."""
+
+    validate_image(image)
+
+    if block_size < 3 or block_size % 2 == 0:
+        raise ValueError(
+            "block_size must be an odd number greater than or equal to 3."
+        )
 
     result = cv2.adaptiveThreshold(
         image,
         255,
         cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv2.THRESH_BINARY,
-        41,
-        12
+        block_size,
+        constant
     )
 
     return result
-
-
 
 def preprocess_image(image, method="original", return_skew=False):
     """
@@ -120,8 +142,7 @@ def preprocess_image(image, method="original", return_skew=False):
     deskew_contrast_binarization
     """
 
-    if len(image.shape) != 2:
-        raise ValueError("Input image must be grayscale.")
+    validate_image(image)
 
     allowed_methods = (
         "original",

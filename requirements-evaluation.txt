@@ -1,0 +1,5 @@
+﻿-r requirements.txt
+
+# Dependencies for dataset evaluation and visualization
+datasets
+matplotlib

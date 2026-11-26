@@ -1,24 +1,27 @@
-import 'dart:io';
 import 'dart:convert';
+import 'dart:io';
 
-import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 
-import 'services/preprocessing_client.dart';
 import 'config/app_config.dart';
-import 'ocr/ocr_result.dart';
+import 'ocr/image_id.dart';
 import 'ocr/ocr_engine.dart';
-import 'ocr/paddle_ocr_engine.dart';
 import 'ocr/ocr_evaluation_logger.dart';
+import 'ocr/ocr_result.dart';
+import 'ocr/ocr_result_sender.dart';
+import 'ocr/paddle_ocr_engine.dart';
+import 'services/preprocessing_client.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  final config = await AppConfig.load();
+    final config = await AppConfig.load();
 
-  runApp(ScanScriptApp(config: config));
+    runApp(ScanScriptApp(config: config));
 }
 
 class ScanScriptApp extends StatelessWidget {
@@ -59,7 +62,7 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
 
   // Mode preprocessing: automatic atau manual.
   String _preprocessingMode = 'automatic';
-  bool _isIamImage = false;
+  bool _isPreprocessedSampleImage = false;
 
   String _preprocessingMethod = 'deskew_contrast_binarization';
 
@@ -68,17 +71,28 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
   double? _selectionScore;
   int _candidateCount = 0;
 
-  String _currentImageId = DateTime.now().millisecondsSinceEpoch.toString();
+  String _currentImageId = newImageId();
 
   int? _preprocessingMs;
 
   late final OcrEngine _ocrEngine;
 
+  // Workstream C: pengiriman hasil OCR
+  late final OcrResultSender _ocrResultSender;
+
+  bool _isSending = false;
+  OcrSendResult? _sendResult;
+  OcrResult? _pendingSendResult;
+
   @override
   void initState() {
     super.initState();
 
-    _ocrEngine = PaddleOcrEngine();
+    _ocrEngine = PaddleOcrEngine(
+      maxProcessingDuration: Duration(milliseconds: widget.config.ocrTimeoutMs),
+    );
+
+    _ocrResultSender = OcrResultSender();
   }
 
   File? _selectedImage;
@@ -101,13 +115,15 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
         _preprocessedImage = null;
         _result = null;
         _errorMessage = null;
+        _sendResult = null;
+        _pendingSendResult = null;
         _preprocessingWarning = null;
         _preprocessingMs = null;
         _selectedMethod = null;
         _selectionScore = null;
         _candidateCount = 0;
-        _isIamImage = false;
-        _currentImageId = DateTime.now().millisecondsSinceEpoch.toString();
+        _isPreprocessedSampleImage = false;
+        _currentImageId = newImageId();
       });
     } catch (e) {
       if (!mounted) return;
@@ -126,14 +142,29 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
     });
 
     try {
-      final uri = Uri.parse(
-        'http://192.168.100.8:8000/preprocessed-image/$imageNumber',
+      final baseUrl = AppConfig.preprocessingBaseUrl.replaceFirst(
+        RegExp(r'/+$'),
+        '',
       );
+
+      final uri = Uri.parse('$baseUrl/preprocessed-image/$imageNumber');
 
       final response = await http.get(uri).timeout(const Duration(seconds: 10));
 
       if (response.statusCode != 200) {
         throw Exception('Server mengembalikan status ${response.statusCode}');
+      }
+
+      if (response.bodyBytes.isEmpty) {
+        throw Exception('Server mengembalikan gambar kosong.');
+      }
+
+      final contentType = response.headers['content-type'] ?? '';
+
+      if (!contentType.startsWith('image/')) {
+        throw Exception(
+          'Respons server bukan gambar. Content-Type: $contentType',
+        );
       }
 
       final directory = await Directory.systemTemp.createTemp('scanscript_');
@@ -149,13 +180,15 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
         _preprocessedImage = null;
         _result = null;
         _errorMessage = null;
+        _sendResult = null;
+        _pendingSendResult = null;
         _preprocessingWarning = null;
         _preprocessingMs = null;
         _selectedMethod = null;
         _selectionScore = null;
         _candidateCount = 0;
-        _isIamImage = true;
-        _currentImageId = DateTime.now().millisecondsSinceEpoch.toString();
+        _isPreprocessedSampleImage = true;
+        _currentImageId = newImageId();
       });
     } catch (e) {
       if (!mounted) return;
@@ -163,40 +196,6 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
       setState(() {
         _errorMessage = 'Gagal mengambil gambar dari Workstream A: $e';
       });
-    }
-  }
-
-  Future<void> _exportJson() async {
-    if (_result == null) return;
-
-    try {
-      final jsonString = const JsonEncoder.withIndent('  ')
-          .convert(_result!.toJson());
-
-      final uri = Uri.parse('http://192.168.100.8:8001/upload-json');
-
-      final response = await http
-          .post(
-            uri,
-            headers: {'Content-Type': 'application/json'},
-            body: jsonString,
-          )
-          .timeout(const Duration(seconds: 10));
-
-      if (response.statusCode != 200) {
-        throw Exception('Server mengembalikan status ${response.statusCode}');
-      }
-
-      if (!mounted) return;
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('JSON berhasil dikirim ke laptop!')),
-      );
-    } catch (e) {
-      if (!mounted) return;
-
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('Gagal mengirim JSON: $e')));
     }
   }
 
@@ -213,6 +212,8 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
       _selectionScore = null;
       _candidateCount = 0;
       _result = null;
+      _sendResult = null;
+      _pendingSendResult = null;
     });
 
     try {
@@ -223,7 +224,7 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
       // Gambar dari Workstream A sudah melalui preprocessing,
       // sehingga tidak diproses ulang. Gambar galeri menggunakan
       // salah satu dari dua mode: Automatic atau Manual.
-      if (!_isIamImage) {
+      if (!_isPreprocessedSampleImage) {
         try {
           debugPrint(
             '[Preprocessing] Mode: $_preprocessingMode. '
@@ -233,9 +234,11 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
           final preprocessResult = _preprocessingMode == 'automatic'
               ? await _preprocessingClient.preprocessImageAuto(
                   imagePath: _selectedImage!.path,
+                  imageId: imageId,
                 )
               : await _preprocessingClient.preprocessImage(
                   imagePath: _selectedImage!.path,
+                  imageId: imageId,
                   method: _preprocessingMethod,
                 );
 
@@ -270,11 +273,20 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
           debugPrint('Candidate Count: ${preprocessResult.candidateCount}');
           debugPrint('Image ID: $imageId');
           debugPrint('Time: ${preprocessResult.preprocessingMs} ms');
-          
-        } catch (e) {
-          debugPrint('[Preprocessing] Gagal: $e');
+        } on PoorQualityException catch (e) {
+          if (!mounted) return;
 
-          // Fallback: tetap lakukan OCR pada gambar asli.
+          setState(() {
+            _preprocessingWarning = e.message;
+            _errorMessage =
+                'Gambar tidak memenuhi persyaratan kualitas. '
+                'Silakan pilih gambar lain.';
+          });
+
+          return;
+        } on PreprocessingNetworkException catch (e) {
+          debugPrint('[Preprocessing] Network error: ${e.message}');
+
           imageForOcr = _selectedImage!;
 
           if (!mounted) return;
@@ -286,33 +298,66 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
             _selectionScore = null;
             _candidateCount = 0;
             _preprocessingWarning =
-                'Preprocessing Workstream A gagal. '
-                'OCR dilanjutkan menggunakan gambar asli. Detail: $e';
+                '${e.message} OCR dilanjutkan menggunakan gambar asli.';
           });
+        } on PreprocessingTimeoutException catch (e) {
+          debugPrint('[Preprocessing] Timeout: ${e.message}');
+
+          imageForOcr = _selectedImage!;
+
+          if (!mounted) return;
+
+          setState(() {
+            _preprocessedImage = null;
+            _preprocessingMs = null;
+            _selectedMethod = null;
+            _selectionScore = null;
+            _candidateCount = 0;
+            _preprocessingWarning =
+                '${e.message} OCR dilanjutkan menggunakan gambar asli.';
+          });
+        } on PreprocessingException catch (e) {
+          debugPrint('[Preprocessing] Error: ${e.message}');
+
+          if (!mounted) return;
+
+          setState(() {
+            _errorMessage = 'Preprocessing gagal: ${e.message}';
+          });
+
+          return;
         }
       }
-
       // OCR menggunakan PaddleOCR melalui Python backend.
       final result = await _ocrEngine.recognize(
         imagePath: imageForOcr.path,
         imageId: imageId,
       );
 
-      // Simpan hasil OCR untuk evaluasi.
-      if (result.status == 'ok') {
-        try {
-          final directory = await getApplicationDocumentsDirectory();
+      // Simpan seluruh hasil OCR untuk evaluasi.
+      try {
+        final directory = await getApplicationDocumentsDirectory();
 
-          final savedFile = await OcrEvaluationLogger.saveResult(
-            result: result,
-            directoryPath: '${directory.path}/ocr_evaluations',
-          );
+        final savedFile = await OcrEvaluationLogger.saveResult(
+          result: result,
+          directoryPath: '${directory.path}/ocr_evaluations',
+        );
 
-          debugPrint('[OCR Logger] Hasil tersimpan: ${savedFile.path}');
-        } catch (e) {
-          debugPrint('[OCR Logger] Gagal menyimpan hasil evaluasi: $e');
-        }
+        debugPrint('[OCR Logger] Hasil tersimpan: ${savedFile.path}');
+      } catch (e) {
+        debugPrint('[OCR Logger] Gagal menyimpan hasil: $e');
       }
+
+      // Tampilkan hasil OCR terlebih dahulu.
+      if (!mounted) return;
+
+      setState(() {
+        _result = result;
+        _pendingSendResult = result;
+      });
+
+      // Kirim hasil OCR ke Workstream C.
+      await _sendOcrResult(result);
 
       debugPrint('========== OCR RESULT ==========');
       debugPrint(jsonEncode(result.toJson()));
@@ -335,15 +380,14 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
       if (!mounted) return;
 
       setState(() {
-        _result = result;
-
-        if (result.status != 'ok') {
+        if (result.status != 'success' && result.status != 'low_confidence') {
           _errorMessage = 'OCR belum berhasil. Status: ${result.status}';
         } else if (result.fullText.trim().isEmpty) {
           _errorMessage =
               'Teks tidak berhasil dikenali. Silakan coba gambar lain.';
-        } else if (result.avgConfidence != null &&
-            result.avgConfidence! < widget.config.lowConfidenceThreshold) {
+        } else if (result.status == 'low_confidence' ||
+            (result.avgConfidence != null &&
+                result.avgConfidence! < widget.config.lowConfidenceThreshold)) {
           _errorMessage =
               'Hasil OCR memiliki tingkat keyakinan rendah. '
               'Silakan periksa kembali teks.';
@@ -364,10 +408,60 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
     }
   }
 
+  Future<void> _sendOcrResult(OcrResult result) async {
+    if (_isSending) return;
+
+    setState(() {
+      _isSending = true;
+      _sendResult = null;
+    });
+
+    try {
+      final sendResult = await _ocrResultSender.send(result);
+
+      if (!mounted) return;
+
+      setState(() {
+        _sendResult = sendResult;
+        _pendingSendResult = sendResult.success ? null : result;
+      });
+
+      debugPrint('[Workstream C] ${sendResult.message}');
+      debugPrint('[Workstream C] HTTP: ${sendResult.statusCode}');
+    } catch (e) {
+      if (!mounted) return;
+
+      setState(() {
+        _sendResult = OcrSendResult(
+          success: false,
+          message: 'Gagal mengirim hasil OCR: $e',
+        );
+
+        _pendingSendResult = result;
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSending = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _retrySendOcrResult() async {
+    final result = _pendingSendResult;
+
+    if (result == null || _isSending) return;
+
+    await _sendOcrResult(result);
+  }
+
   @override
   void dispose() {
     _ocrEngine.close();
     _preprocessingClient.close();
+    _ocrResultSender.close();
+
     super.dispose();
   }
 
@@ -381,20 +475,14 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
             width: 155,
             child: Text(
               label,
-              style: const TextStyle(
-                fontSize: 12,
-                color: Colors.black54,
-              ),
+              style: const TextStyle(fontSize: 12, color: Colors.black54),
             ),
           ),
           const Text(': '),
           Expanded(
             child: Text(
               value,
-              style: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-              ),
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
             ),
           ),
         ],
@@ -457,7 +545,7 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
                         fontWeight: FontWeight.bold,
                       ),
                     ),
-                    if (_isIamImage) ...[
+                    if (_isPreprocessedSampleImage) ...[
                       const SizedBox(height: 8),
                       const Text(
                         'Gambar dari Workstream A dianggap sudah diproses dan akan langsung diteruskan ke OCR.',
@@ -488,7 +576,8 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
                         ),
                       ],
                       selected: {_preprocessingMode},
-                      onSelectionChanged: (_isProcessing || _isIamImage)
+                      onSelectionChanged:
+                          (_isProcessing || _isPreprocessedSampleImage)
                           ? null
                           : (selection) {
                               setState(() {
@@ -501,6 +590,8 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
                                 _result = null;
                                 _errorMessage = null;
                                 _preprocessingWarning = null;
+                                _sendResult = null;
+                                _pendingSendResult = null;
                               });
                             },
                       showSelectedIcon: false,
@@ -508,7 +599,8 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
                         visualDensity: VisualDensity.compact,
                       ),
                     ),
-                    if (_preprocessingMode == 'automatic' && !_isIamImage) ...[
+                    if (_preprocessingMode == 'automatic' &&
+                        !_isPreprocessedSampleImage) ...[
                       const SizedBox(height: 8),
                       const Text(
                         'Sistem akan mencoba kandidat preprocessing dan memilih hasil terbaik secara otomatis.',
@@ -519,7 +611,8 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
                         ),
                       ),
                     ],
-                    if (_preprocessingMode == 'manual' && !_isIamImage) ...[
+                    if (_preprocessingMode == 'manual' &&
+                        !_isPreprocessedSampleImage) ...[
                       const SizedBox(height: 16),
                       const Text(
                         'Metode preprocessing',
@@ -536,30 +629,30 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
                           ),
                         ),
                         items: const [
-                        DropdownMenuItem(
-                          value: 'original',
-                          child: Text('Original'),
-                        ),
-                        DropdownMenuItem(
-                          value: 'contrast',
-                          child: Text('Contrast'),
-                        ),
-                        DropdownMenuItem(
-                          value: 'binarization',
-                          child: Text('Binarization'),
-                        ),
-                        DropdownMenuItem(
-                          value: 'contrast_binarization',
-                          child: Text('Contrast + Binarization'),
-                        ),
-                        DropdownMenuItem(
-                          value: 'deskew',
-                          child: Text('Deskew'),
-                        ),
-                        DropdownMenuItem(
-                          value: 'deskew_contrast_binarization',
-                          child: Text('Deskew + Contrast + Binarization'),
-                        ),
+                          DropdownMenuItem(
+                            value: 'original',
+                            child: Text('Original'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'contrast',
+                            child: Text('Contrast'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'binarization',
+                            child: Text('Binarization'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'contrast_binarization',
+                            child: Text('Contrast + Binarization'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'deskew',
+                            child: Text('Deskew'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'deskew_contrast_binarization',
+                            child: Text('Deskew + Contrast + Binarization'),
+                          ),
                         ],
                         onChanged: _isProcessing
                             ? null
@@ -575,6 +668,8 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
                                     _result = null;
                                     _errorMessage = null;
                                     _preprocessingWarning = null;
+                                    _sendResult = null;
+                                    _pendingSendResult = null;
                                   });
                                 }
                               },
@@ -775,10 +870,7 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
                       ),
                       const SizedBox(height: 12),
                       if (_selectedMethod != null)
-                        _buildMetadataRow(
-                          'Metode terpilih',
-                          _selectedMethod!,
-                        ),
+                        _buildMetadataRow('Metode terpilih', _selectedMethod!),
                       if (_selectionScore != null)
                         _buildMetadataRow(
                           'Selection score',
@@ -794,13 +886,10 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
                           'Waktu preprocessing',
                           '$_preprocessingMs ms',
                         ),
-                      if (_selectedMethod == null && _isIamImage)
+                      if (_selectedMethod == null && _isPreprocessedSampleImage)
                         const Text(
                           'Gambar diambil dari Workstream A dan tidak diproses ulang.',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: Colors.black54,
-                          ),
+                          style: TextStyle(fontSize: 12, color: Colors.black54),
                         ),
                     ],
                   ),
@@ -878,15 +967,22 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
                       Align(
                         alignment: Alignment.centerRight,
                         child: TextButton.icon(
-                          onPressed: _result!.fullText.isEmpty
+                          onPressed: _result!.fullText.trim().isEmpty
                               ? null
-                              : () {
-                                  // Fitur salin teks dapat ditambahkan berikutnya.
-                                  ScaffoldMessenger.of(context).showSnackBar(
+                              : () async {
+                                  final messenger = ScaffoldMessenger.of(
+                                    context,
+                                  );
+
+                                  await Clipboard.setData(
+                                    ClipboardData(text: _result!.fullText),
+                                  );
+
+                                  if (!mounted) return;
+
+                                  messenger.showSnackBar(
                                     const SnackBar(
-                                      content: Text(
-                                        'Fitur salin akan ditambahkan berikutnya.',
-                                      ),
+                                      content: Text('Teks berhasil disalin!'),
                                     ),
                                   );
                                 },
@@ -894,15 +990,65 @@ class _ScanScriptHomePageState extends State<ScanScriptHomePage> {
                           label: const Text('Salin teks'),
                         ),
                       ),
-                      const SizedBox(height: 8),
-                      SizedBox(
-                        width: double.infinity,
-                        child: OutlinedButton.icon(
-                          onPressed: _exportJson,
-                          icon: const Icon(Icons.file_download_outlined),
-                          label: const Text('Ekspor JSON'),
+
+                      const SizedBox(height: 12),
+
+                      // Status pengiriman ke Workstream C
+                      if (_sendResult != null) ...[
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Icon(
+                              _sendResult!.success
+                                  ? Icons.check_circle_outline
+                                  : Icons.error_outline,
+                              color: _sendResult!.success
+                                  ? Colors.green
+                                  : Colors.red,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _sendResult!.message,
+                                style: TextStyle(
+                                  color: _sendResult!.success
+                                      ? Colors.green.shade800
+                                      : Colors.red.shade800,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
-                      ),
+                      ],
+
+                      if (_isSending) ...[
+                        const SizedBox(height: 12),
+                        const Row(
+                          children: [
+                            SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            SizedBox(width: 8),
+                            Text('Mengirim hasil ke Workstream C...'),
+                          ],
+                        ),
+                      ],
+
+                      if (_pendingSendResult != null && !_isSending) ...[
+                        const SizedBox(height: 12),
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
+                            onPressed: _retrySendOcrResult,
+                            icon: const Icon(Icons.refresh),
+                            label: const Text('Kirim ulang hasil OCR'),
+                          ),
+                        ),
+                      ],
+
+                      const SizedBox(height: 8),
                     ],
                   ),
                 ),
