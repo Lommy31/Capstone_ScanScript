@@ -1,0 +1,46 @@
+name: workstream_c
+description: "ScanScript – Workstream C (UI, Correction & Export)."
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.8.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # Pilih foto dari galeri (sama dengan yang dipakai Workstream B).
+  image_picker: ^1.2.4
+  # Layar kamera di dalam app (pratinjau + bingkai + tombol Galeri). Kamera
+  # bawaan HP lewat image_picker tidak bisa ditambahi tombol Galeri.
+  camera: ^0.11.0
+  # Persistensi riwayat lokal. Paling ringan: tanpa code generation.
+  sqflite: ^2.4.2
+  # Lokasi folder database & file (.txt, salinan foto).
+  path_provider: ^2.1.6
+  path: ^1.9.1
+  # Memanggil server preprocessing (Workstream A) dan health check server OCR.
+  http: ^1.6.0
+  # Workstream B: dipakai langsung `PaddleOcrEngine` + model OcrResult-nya
+  # (adapter di lib/services/server_scan_pipeline.dart).
+  workstream_b:
+    path: ../workstream_b
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  # Menjalankan sqflite di `flutter test` (desktop/VM) untuk test repository.
+  sqflite_common_ffi: ^2.3.6
+  # Menguji timeout 2 menit tanpa menunggu sungguhan.
+  fake_async: ^1.3.1
+
+flutter:
+  uses-material-design: true
+  assets:
+    # Salinan dari workstream_b/assets/config.json (config bersama).
+    # Flutter tidak bisa membaca asset di luar folder package, jadi
+    # nilai di sini HARUS disamakan bila config bersama berubah.
+    - assets/config.json
